@@ -42,12 +42,11 @@ http://127.0.0.1:8000/docs. Keep both terminals running.
 
 ## Getting started
 
-1. On Dashboard, select 300 judgments and click Load & Index Corpus.
+1. On Dashboard, select 300 judgments, choose all years, and click Load & Index Corpus. The all-years mode aims to collect half before 2000 and half from 2000 onward, across decade bands through 2025. Smaller year bands are used for 2020–2024 and 2025. Each band has a bounded scan; spare clean records can fill shortages. Actual loaded coverage and counts by year appear on the dashboard. Either period can be selected alone. This is a sample, not a complete live record of all Supreme Court judgments.
 2. Wait for the index to be ready (internet access is required for Hugging Face).
 3. Search for a legal term, open a result, or compare two cases.
 4. Upload a text-based PDF under Document Management.
-5. Under Model Training & Eval, train the classifier and view the metrics.
-   Select a larger corpus if there are too few samples per category.
+5. Under Model Training & Eval, select Labelled Indian High Court cases and train the case-type classifier. This separate dataset is cached locally. The original Supreme Court search corpus is unchanged. You may also train on the search corpus if it contains enough labels.
 
 ## Project structure
 
@@ -63,8 +62,8 @@ LegalAI/
 
 Data source: https://huggingface.co/datasets/therajasekhar/india-public-supreme-court-judgments
 Check its source terms before redistribution. No dataset or pretrained classifier
-is bundled. Corpus, uploaded documents and metrics are held in memory and reset
-when the backend restarts. Trained model files are written to saved_models/.
+is bundled. The latest public judgment corpus is saved in local_data/corpus.json.gz and restored on backend restart. Uploaded PDFs, searches, and evaluation metrics remain in memory. Trained model files are written to saved_models/. Local data and model files are Git-ignored.
+The loader filters heavily noisy text using a heuristic and prioritizes existing source labels. It may return fewer judgments than requested. Category labels come from one metadata field (case type or disposal outcome), never invented labels. Classification uses only labelled judgments. Older documents are still supported; text extraction can contain OCR errors.
 Similarity is lexical TF-IDF, not a deep semantic model. Section and entity
 extraction are rule-based and lack annotated evaluation data. Scanned PDFs
 without a text layer do not receive OCR. This is a research/learning project,
@@ -76,3 +75,9 @@ After installing the Python dependencies, run:
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
+
+### Separate training source
+
+The case-type classifier can use the high_courts configuration of [overthelex/indian-court-decisions](https://huggingface.co/datasets/overthelex/indian-court-decisions), using its case_type metadata (not invented labels). Data is sourced from Dattam Labs / AWS Open Data under CC BY 4.0. The bounded sample is not a representative benchmark of all Indian courts. Evaluation measures held-out documents from the selected source, not accuracy on the unlabelled Supreme Court corpus. Case-type labels may be extracted metadata and may contain errors. This is document categorization, not future judgment prediction.
+
+Case titles may be extracted from clear captions in the original text; unclear captions retain the judgment reference. Verify extracted titles against the original judgment.

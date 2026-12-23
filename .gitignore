@@ -11,3 +11,5 @@ saved_models/
 *.joblib
 .cache/
 .DS_Store
+
+local_data/

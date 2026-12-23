@@ -7,6 +7,7 @@ export default function ModelMlPage({ onRefreshDashboard }) {
   const [subTab, setSubTab] = React.useState("training");
   const [task, setTask] = React.useState("classification");
   const [epochs, setEpochs] = React.useState(10);
+  const [source, setSource] = React.useState("labelled");
   const [maxClasses, setMaxClasses] = React.useState(4);
   const [status, setStatus] = React.useState(null);
   const [training, setTraining] = React.useState(false);
@@ -23,7 +24,7 @@ export default function ModelMlPage({ onRefreshDashboard }) {
     setError("");
     setTraining(true);
     try {
-      const data = await api.trainModel({ task, epochs, max_classes: maxClasses });
+      const data = await api.trainModel({ task, epochs, max_classes: maxClasses, source });
       setStatus(data);
       onRefreshDashboard();
       setSubTab("evaluation");
@@ -77,6 +78,14 @@ export default function ModelMlPage({ onRefreshDashboard }) {
             </div>
             {task === "classification" && (
               <>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Training dataset</label>
+                  <select value={source} onChange={(e) => setSource(e.target.value)} className="w-full p-2.5 rounded border text-xs bg-parchment">
+                    <option value="labelled">Labelled Indian High Court cases</option>
+                    <option value="corpus">Loaded Supreme Court corpus</option>
+                  </select>
+                  <p className="mt-2 text-xs text-stone-600">The separate labelled dataset is used for case-type classification, not to label the Supreme Court search results. First use requires a download.</p>
+                </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">Epochs: {epochs}</label>
                   <input type="range" min={5} max={25} value={epochs} onChange={(e) => setEpochs(Number(e.target.value))} className="w-full" />
@@ -141,6 +150,11 @@ export default function ModelMlPage({ onRefreshDashboard }) {
               <div className="bg-white p-6 rounded-xl border text-xs text-stone-600">Switch to <strong>Model Training</strong> and click <strong>Train Model</strong> first.</div>
             ) : (
               <div className="space-y-6">
+                <div className="bg-white p-4 rounded-xl border text-xs">
+                  <p><strong>Training data:</strong> {clsEval.training_source}</p>
+                  <p><strong>Label:</strong> {clsEval.category_basis}</p>
+                  {clsEval.credit && <p className="mt-1 text-stone-600">{clsEval.credit}</p>}
+                </div>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                   {[
                     { label: "Accuracy", val: clsEval.accuracy },

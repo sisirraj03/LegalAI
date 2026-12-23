@@ -1,7 +1,10 @@
 
 import re, os, io, uuid, joblib
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Literal
+from contextlib import asynccontextmanager
+from corpus_utils import DEFAULT_DATASET, collect_period, assign_categories, save_corpus, read_corpus, upgrade_cached_titles, plan_year_groups, collect_year_group, summarize_years
+from training_data import TRAIN_DATASET, TRAIN_CONFIG, CREDIT, load_training_sample
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, UploadFile, File, HTTPException
@@ -15,7 +18,20 @@ from sklearn.linear_model import SGDClassifier
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, log_loss
 from sklearn.metrics.pairwise import cosine_similarity
 
-app = FastAPI(title="LegalAI Backend API")
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        cached = read_corpus()
+        if cached:
+            STATE["docs"] = upgrade_cached_titles(cached["docs"])
+            STATE["corpus"] = cached["metadata"]
+            log_act(f"Restored {len(STATE['docs'])} judgments from local cache")
+    except (OSError, ValueError, KeyError) as exc:
+        log_act(f"Local corpus could not be restored: {exc}")
+    yield
+
+
+app = FastAPI(title="LegalAI Backend API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["*"], allow_headers=["*"])
 
 SECTION_RE = re.compile(
@@ -33,6 +49,7 @@ ENTITY_RE = {
 
 STATE = {
     "docs": [],
+    "corpus": {},
     "searches": [],
     "activity": [{"action": "LegalAI System Initialized", "time": datetime.now().strftime("%H:%M:%S")}],
     "ml": {
@@ -72,7 +89,8 @@ def log_act(msg: str):
 
 
 class LoadReq(BaseModel):
-    hf_id: str = "therajasekhar/india-public-supreme-court-judgments"
+    hf_id: str = DEFAULT_DATASET
+    period: Literal["all", "before2000", "from2000"] = "all"
     max_rows: int = Field(default=600, ge=1, le=2000)
 
 
@@ -102,45 +120,64 @@ class TrainReq(BaseModel):
     task: str = "classification"
     epochs: int = Field(default=10, ge=1, le=50)
     max_classes: int = Field(default=4, ge=2, le=8)
+    source: Literal["labelled", "corpus"] = "labelled"
 
 
 @app.post("/api/corpus/load")
 def load_corpus(req: LoadReq):
     from datasets import load_dataset
-    ds = load_dataset(req.hf_id, split="train", streaming=True)
-    docs = []
-    scanned = 0
-    max_scan = max(req.max_rows * 10, 15000)
-    for item in ds:
-        scanned += 1
-        if scanned > max_scan:
-            break
-        ft = str(item.get("full_text") or "").strip()
-        if len(ft) < 60 or ft.lower() in {"none", "nan", "null"}:
-            continue
-        cat = str(item.get("disposal_nature_normalized") or item.get("case_type") or "").strip()
-        if cat.lower() in {"none", "nan", "null"}:
-            cat = ""
-        yr = str(item.get("year") or "").replace(".0", "").strip()
-        docs.append({
-            "id": str(item.get("entity_uid") or uuid.uuid4()),
-            "title": str(item.get("title") or f"Supreme Court Judgment #{len(docs)+1}").strip(),
-            "court_name": str(item.get("court_name") or "Supreme Court of India").strip(),
-            "decision_date": str(item.get("decision_date") or yr).strip(),
-            "year": yr,
-            "case_number": str(item.get("cnr") or "").strip(),
-            "category": cat,
-            "full_text": ft,
-            "sections": extract_sections(ft),
-            "entities": extract_entities(ft),
-            "status": "Processed",
-            "is_uploaded": False,
-        })
+    # Each year band is fetched separately using Parquet filter pushdown.
+    plan = plan_year_groups(req.period, req.max_rows)
+    docs, reserves = [], []
+    try:
+        for start, end, quota in plan:
+            rows = load_dataset(req.hf_id, split="train", streaming=True,
+                                filters=[("year", ">=", start), ("year", "<=", end)])
+            selected, spare = collect_year_group(rows, start, end, quota)
+            docs.extend(selected)
+            reserves.extend(spare)
+            print(f"LegalAI: {start}-{end}: {len(selected)}/{quota} judgments", flush=True)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Dataset could not be streamed: {exc}") from exc
+    # If a particular band has fewer clean documents, use spare records from
+    # other permitted bands, preserving the actual coverage in dashboard counts.
+    seen = {d["id"] for d in docs}
+    for d in reserves:
         if len(docs) >= req.max_rows:
             break
+        if d["id"] not in seen:
+            docs.append(d)
+            seen.add(d["id"])
+    docs.sort(key=lambda d: (int(d["year"]), d["id"]))
+    if not docs:
+        raise HTTPException(status_code=422, detail="No usable judgments found in the selected period.")
+    category_basis = assign_categories(docs)
+    for d in docs:
+        d["sections"] = extract_sections(d["full_text"])
+        d["entities"] = extract_entities(d["full_text"])
+    metadata = {
+        "dataset": req.hf_id,
+        "period": req.period,
+        "requested": req.max_rows,
+        "before_2000": sum(int(d["year"]) < 2000 for d in docs),
+        "from_2000": sum(int(d["year"]) >= 2000 for d in docs),
+        "labelled": sum(bool(d["category"]) for d in docs),
+        "category_basis": category_basis,
+        **summarize_years(docs),
+    }
+    try:
+        save_corpus(docs, metadata)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not save local corpus: {exc}") from exc
     STATE["docs"] = [d for d in STATE["docs"] if d["is_uploaded"]] + docs
+    STATE["corpus"] = metadata
+    current_eval = STATE["ml"]["evaluation"]["classification"]
+    if not current_eval or current_eval.get("training_source") != f"{TRAIN_DATASET} / {TRAIN_CONFIG}":
+        STATE["ml"]["status"] = "Not Started"
+        STATE["ml"]["last_trained"] = None
+        STATE["ml"]["evaluation"]["classification"] = None
     log_act(f"Indexed {len(docs)} judgments from {req.hf_id}")
-    return {"indexed_count": len(docs)}
+    return {"indexed_count": len(docs), **metadata}
 
 
 @app.get("/api/dashboard")
@@ -158,6 +195,7 @@ def dashboard():
     cls_eval = STATE["ml"]["evaluation"]["classification"]
     return {
         "total_judgments": len(docs),
+        "corpus": {**STATE["corpus"], **summarize_years(docs)},
         "processed_docs": sum(1 for d in docs if d["status"] == "Processed"),
         "total_searches": len(STATE["searches"]),
         "classified_cases": cls_eval["classified_count"] if cls_eval else 0,
@@ -199,6 +237,11 @@ def search_cases(req: SearchReq):
     return {"total": len(scored), "results": scored[start:start + req.page_size]}
 
 
+@app.get("/api/catalog")
+def catalog():
+    return {"documents": [{k: d[k] for k in ("id", "title", "year")} for d in STATE["docs"]]}
+
+
 @app.get("/api/documents")
 def list_documents(q: str = "", status: str = ""):
     docs = STATE["docs"]
@@ -230,8 +273,20 @@ async def upload_pdfs(files: List[UploadFile] = File(...)):
 
 @app.delete("/api/documents/{doc_id}")
 def delete_doc(doc_id: str):
-    STATE["docs"] = [d for d in STATE["docs"] if d["id"] != doc_id]
-    log_act("Deleted an uploaded document")
+    remaining = [d for d in STATE["docs"] if d["id"] != doc_id]
+    if any(d["id"] == doc_id and not d["is_uploaded"] for d in STATE["docs"]):
+        corpus = [d for d in remaining if not d["is_uploaded"]]
+        metadata = dict(STATE["corpus"])
+        metadata.update(before_2000=sum(int(d["year"]) < 2000 for d in corpus),
+                        from_2000=sum(int(d["year"]) >= 2000 for d in corpus),
+                        labelled=sum(bool(d["category"]) for d in corpus))
+        save_corpus(corpus, metadata)
+        STATE["corpus"] = metadata
+        STATE["ml"]["evaluation"]["classification"] = None
+        STATE["ml"]["status"] = "Not Started"
+        STATE["ml"]["last_trained"] = None
+    STATE["docs"] = remaining
+    log_act("Deleted a document")
     return {"deleted": True}
 
 
@@ -295,20 +350,35 @@ def ml_status():
 
 @app.post("/api/ml/train")
 def ml_train(req: TrainReq):
-    docs = [d for d in STATE["docs"] if d["category"] and not d["is_uploaded"]]
     if req.task != "classification":
         raise HTTPException(status_code=400, detail="This task uses rule-based extraction; no model training is required.")
 
-    vc = pd.Series([d["category"] for d in docs]).value_counts()
+    if req.source == "labelled":
+        try:
+            docs = load_training_sample()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Labelled training data could not be loaded: {exc}") from exc
+        source = f"{TRAIN_DATASET} / {TRAIN_CONFIG}"
+        category_basis = "Case type (source metadata)"
+        credit = CREDIT
+    else:
+        docs = [d for d in STATE["docs"] if d["category"] and not d["is_uploaded"]]
+        source = STATE["corpus"].get("dataset", "Loaded search corpus")
+        category_basis = STATE["corpus"].get("category_basis", "Source category")
+        credit = ""
+    vc = pd.Series([d["category"] for d in docs], dtype="str").value_counts()
     top_cats = vc[vc >= 10].head(req.max_classes).index.tolist()
     filtered = [d for d in docs if d["category"] in top_cats]
     if len(top_cats) < 2:
-        raise HTTPException(status_code=400, detail="Need at least 2 categories with >=10 samples. Load more judgments.")
+        raise HTTPException(status_code=400, detail="Need at least 2 source-labelled categories with 10 samples each. Choose a larger corpus or another period. Unlabelled judgments are not used for training.")
 
     X = [d["full_text"] for d in filtered]
     y = [d["category"] for d in filtered]
-    X_tv, X_test, y_tv, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
-    X_train, X_val, y_train, y_val = train_test_split(X_tv, y_tv, test_size=0.18, random_state=42, stratify=y_tv)
+    try:
+        X_tv, X_test, y_tv, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+        X_train, X_val, y_train, y_val = train_test_split(X_tv, y_tv, test_size=0.18, random_state=42, stratify=y_tv)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Not enough labelled samples for stratified training, validation and testing.") from exc
 
     vec = TfidfVectorizer(max_features=5000, stop_words="english", ngram_range=(1, 2))
     X_tr_v = vec.fit_transform(X_train)
@@ -332,6 +402,9 @@ def ml_train(req: TrainReq):
     STATE["ml"]["status"] = "Completed"
     STATE["ml"]["last_trained"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     STATE["ml"]["evaluation"]["classification"] = {
+        "category_basis": category_basis,
+        "training_source": source,
+        "credit": credit,
         "accuracy": float(accuracy_score(y_test, y_pred)),
         "precision": float(precision_score(y_test, y_pred, average="macro", zero_division=0)),
         "recall": float(recall_score(y_test, y_pred, average="macro", zero_division=0)),
@@ -343,5 +416,5 @@ def ml_train(req: TrainReq):
         "classified_count": len(filtered),
         "splits": {"train": len(X_train), "val": len(X_val), "test": len(X_test)},
     }
-    log_act("Trained Case Classification model & updated metrics")
+    log_act(f"Trained case classifier using {source}")
     return STATE["ml"]

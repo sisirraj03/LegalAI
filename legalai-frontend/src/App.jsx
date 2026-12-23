@@ -39,18 +39,18 @@ export default function App() {
     try {
       const d = await api.getDashboard();
       setStats(d);
-      const list = await api.getDocuments("");
+      const list = await api.getCatalog();
       setCatalog(list.documents || []);
     } catch (_) {}
   };
 
   React.useEffect(() => { refreshAll(); }, []);
 
-  const handleLoadCorpus = async (hfId, maxRows) => {
+  const handleLoadCorpus = async (hfId, maxRows, period) => {
     setLoadingCorpus(true);
     try {
-      const res = await api.loadCorpus(hfId, maxRows);
-      notify(`Indexed ${res.indexed_count} Indian Supreme Court judgments.`);
+      const res = await api.loadCorpus(hfId, maxRows, period);
+      notify(`Indexed ${res.indexed_count} judgments; ${res.labelled} labelled.`);
       await refreshAll();
     } catch (e) {
       notify("Error: " + e.message);

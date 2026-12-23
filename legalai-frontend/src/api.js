@@ -9,13 +9,14 @@ async function req(url, options = {}) {
 }
 
 export const api = {
-  loadCorpus: (hf_id, max_rows) =>
+  loadCorpus: (hf_id, max_rows, period) =>
     req("/corpus/load", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hf_id, max_rows }),
+      body: JSON.stringify({ hf_id, max_rows, period }),
     }),
   getDashboard: () => req("/dashboard"),
+  getCatalog: () => req("/catalog"),
   searchCases: (payload) =>
     req("/search", {
       method: "POST",

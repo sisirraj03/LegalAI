@@ -105,7 +105,7 @@ export default function DocumentsPage({ onOpenCase, onRefreshDashboard }) {
                   </td>
                   <td className="p-3 text-stone-600">{d.court_name}</td>
                   <td className="p-3 text-stone-600">{d.decision_date || "N/A"}</td>
-                  <td className="p-3 text-stone-600">{d.category || "General"}</td>
+                  <td className="p-3 text-stone-600">{d.category || "Unlabelled"}</td>
                   <td className="p-3 text-stone-600">{(d.sections || []).length}</td>
                   <td className="p-3">
                     <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">{d.status}</span>
